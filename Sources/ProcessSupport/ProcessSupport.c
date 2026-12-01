@@ -4,20 +4,48 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/proc_info.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <util.h>
 
-int prde_spawn(const char *path, char *const argv[], char *const envp[], pid_t *pid) {
+int prde_spawn(const char *path, char *const argv[], char *const envp[], pid_t *pid,
+               int *terminal) {
+  if (!pid || !terminal) return EINVAL;
+  *terminal = -1;
+
+  struct winsize size = {.ws_row = 24, .ws_col = 160};
+  int master = -1;
+  int slave = -1;
+  if (openpty(&master, &slave, NULL, NULL, &size) == -1) return errno;
+
+  int flags = fcntl(master, F_GETFL);
+  if (flags == -1 || fcntl(master, F_SETFL, flags | O_NONBLOCK) == -1 ||
+      fcntl(master, F_SETFD, FD_CLOEXEC) == -1 || fcntl(slave, F_SETFD, FD_CLOEXEC) == -1) {
+    int error = errno;
+    close(slave);
+    close(master);
+    return error;
+  }
+
   posix_spawnattr_t attributes;
   posix_spawn_file_actions_t actions;
   int error = posix_spawnattr_init(&attributes);
-  if (error) return error;
+  if (error) {
+    close(slave);
+    close(master);
+    return error;
+  }
   error = posix_spawn_file_actions_init(&actions);
   if (error) {
     posix_spawnattr_destroy(&attributes);
+    close(slave);
+    close(master);
     return error;
   }
 
@@ -25,15 +53,38 @@ int prde_spawn(const char *path, char *const argv[], char *const envp[], pid_t *
   error = posix_spawnattr_setflags(&attributes,
                                   POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
   if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
-  if (!error) error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-  if (!error) error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-  if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  if (!error) error = posix_spawn(pid, path, &actions, &attributes, argv, envp);
+  if (!error) error = posix_spawn_file_actions_adddup2(&actions, slave, STDIN_FILENO);
+  if (!error) error = posix_spawn_file_actions_adddup2(&actions, slave, STDOUT_FILENO);
+  if (!error) error = posix_spawn_file_actions_adddup2(&actions, slave, STDERR_FILENO);
+  int spawned = 0;
+  if (!error) {
+    error = posix_spawn(pid, path, &actions, &attributes, argv, envp);
+    spawned = error == 0;
+  }
   int action_error = posix_spawn_file_actions_destroy(&actions);
   int attr_error = posix_spawnattr_destroy(&attributes);
-  if (error) return error;
-  if (action_error) return action_error;
-  return attr_error;
+  int slave_error = close(slave) == -1 ? errno : 0;
+  if (!error) error = action_error;
+  if (!error) error = attr_error;
+  if (!error) error = slave_error;
+  if (error) {
+    if (spawned) {
+      if (kill(-*pid, SIGKILL) == -1 && errno != ESRCH) {
+        error = errno;
+      } else {
+        int status;
+        pid_t result;
+        do {
+          result = waitpid(*pid, &status, 0);
+        } while (result == -1 && errno == EINTR);
+        if (result == -1 && errno != ECHILD) error = errno;
+      }
+    }
+    close(master);
+    return error;
+  }
+  *terminal = master;
+  return 0;
 }
 
 static int processes_listen(uint32_t type, uint32_t typeinfo, uint16_t port);
