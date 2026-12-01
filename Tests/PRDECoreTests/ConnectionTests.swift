@@ -50,6 +50,29 @@ struct ConnectionTests {
     }
   }
 
+  @Test func automaticallyApprovesPRDESessionAccess() async throws {
+    try await withFixture(mode: "access-prompt") { fixture in
+      try await fixture.controller.start(port: fixture.port)
+      #expect(fixture.controller.state == .running)
+      #expect(FileManager.default.fileExists(atPath: fixture.path("proxy-approved")))
+      #expect(FileManager.default.fileExists(atPath: fixture.path("postgres-approved")))
+    }
+  }
+
+  @Test func doesNotApproveUnrelatedPrompts() async throws {
+    try await withFixture(mode: "unrelated-prompt", timeout: .seconds(1)) { fixture in
+      do {
+        try await fixture.controller.start(port: fixture.port)
+        Issue.record("An unrelated prompt must not be approved")
+      } catch let error as ConnectionFailure {
+        #expect(error.message.contains("Nomad proxy did not become ready"))
+      }
+      #expect(fixture.controller.state == .stopped)
+      #expect(!FileManager.default.fileExists(atPath: fixture.path("proxy-approved")))
+      try await fixture.assertGone(fixture.recordedPIDs())
+    }
+  }
+
   @Test func stopDuringStartupNeverLaunchesPostgres() async throws {
     try await withFixture(mode: "slow-proxy") { fixture in
       let startup = Task { try await fixture.controller.start(port: fixture.port) }

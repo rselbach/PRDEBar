@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 static int record_pid(const char *role, const char *kind) {
@@ -27,6 +28,39 @@ int main(int argc, char **argv) {
   const char *mode = getenv("PRDE_TEST_MODE");
   if (!mode) mode = "normal";
   if (record_pid(role, "parent")) return 3;
+  if (strcmp(mode, "access-prompt") == 0 || strcmp(mode, "unrelated-prompt") == 0) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 25;
+    struct termios original;
+    if (tcgetattr(STDIN_FILENO, &original) == -1) return 26;
+    struct termios raw = original;
+    cfmakeraw(&raw);
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == -1) return 26;
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    if (poll(&input, 1, 0) != 0) return 27;
+    const int access_prompt = strcmp(mode, "access-prompt") == 0;
+    if (access_prompt) {
+      fputs("\u2503 ? You are currently missing required Doormat groups necessary for PRDE.\r\n"
+            "\u2503 Would you like to automatically request \033[1m\"session\"\033[0m access to the "
+            "pedp_remote_dev AWS account?\r\n\u2503 (Type 'yes' to", stdout);
+      if (fflush(stdout) != 0) return 28;
+      usleep(100000);
+      fputs(" confirm)\r\n\u2503 > ", stdout);
+    } else {
+      fputs("Delete all PRDE data? (Type 'yes' to confirm)\r\n> ", stdout);
+    }
+    if (fflush(stdout) != 0) return 28;
+    char answer[16] = {0};
+    for (size_t i = 0; i < sizeof(answer) - 1; i++) {
+      if (read(STDIN_FILENO, &answer[i], 1) != 1) return 29;
+      if (answer[i] == '\r' || answer[i] == '\n') {
+        answer[i] = '\0';
+        break;
+      }
+    }
+    if (strcmp(answer, "yes") != 0) return 30;
+    if (record_pid(role, "approved")) return 31;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &original) == -1) return 26;
+  }
   if (strcmp(mode, "early-exit") == 0 ||
       (!proxy && strcmp(mode, "postgres-exit") == 0)) {
     for (int i = 0; i < 100000; i++) fputs("Greendale diagnostic\n", stderr);
